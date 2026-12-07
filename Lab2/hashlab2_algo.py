@@ -458,8 +458,7 @@ __kernel void verify_single_candidates_kernel(
         x = ripemd320_32hex_last32(r0, r1, r2, r3, r4, r5, x);
     }
     if (ripemd320_32hex_last32(r0, r1, r2, r3, r4, r5, x) == target_h) {
-        uint prev = atomic_min(&best_step[gid], j);
-        if (j < prev) {
+        if (atomic_cmpxchg(&best_step[gid], L + 1u, j) == (L + 1u)) {
             found_x[gid] = x;
         }
     }
@@ -866,7 +865,9 @@ def build_multiple_tables_gpu(
             buf_xL = cl.Buffer(engine.ctx, mf.WRITE_ONLY, max_total_chains * 4)
             buf_r = cl.Buffer(engine.ctx, mf.READ_ONLY, tables_per_batch * 6 * 4)
 
-            with ThreadPoolExecutor(max_workers=min(4, os.cpu_count() or 2)) as executor:
+            max_workers = min(4, os.cpu_count() or 2)
+            max_pending = max_workers * 2
+            with ThreadPoolExecutor(max_workers=max_workers) as executor:
                 for batch_start in range(0, K, tables_per_batch):
                     batch_end = min(K, batch_start + tables_per_batch)
                     batch_tables = batch_end - batch_start
@@ -900,7 +901,7 @@ def build_multiple_tables_gpu(
                         executor.submit(_pack_batch_tables, xL_batch, x0_batch, K, batch_tables)
                     )
 
-                    while futures and futures[0].done():
+                    while futures and (len(futures) >= max_pending or futures[0].done()):
                         tables.extend(futures.pop(0).result())
                         if audit_fn and (len(tables) >= next_log or len(tables) == K):
                             audit_fn(
@@ -999,7 +1000,9 @@ def find_preimages_single_gpu(
             y_init = t_slice.copy()
             best_step = np.full(count, L + 1, dtype=np.uint32)
             found_x = np.zeros(count, dtype=np.uint32)
-            max_cands = max(65536, count * 8)
+            step_budget = (1 << 21) if engine.is_discrete else (1 << 17)
+            safe_step = max(1, min(step_chunk, step_budget // max(1, count)))
+            max_cands = max(65536, count * safe_step)
 
             buf_targets = buf_y = buf_best = buf_x = None
             buf_ccnt = buf_cgid = buf_cx0 = buf_cj = None
@@ -1013,8 +1016,6 @@ def find_preimages_single_gpu(
                 buf_cx0 = cl.Buffer(engine.ctx, mf.READ_WRITE, max_cands * 4)
                 buf_cj = cl.Buffer(engine.ctx, mf.READ_WRITE, max_cands * 4)
 
-                step_budget = (1 << 21) if engine.is_discrete else (1 << 17)
-                safe_step = max(1, min(step_chunk, step_budget // max(1, count)))
                 for j_start in range(1, L + 1, safe_step):
                     j_end = min(L, j_start + safe_step - 1)
                     cl.enqueue_copy(engine.queue, buf_ccnt, zero_count, is_blocking=False)
@@ -1047,7 +1048,12 @@ def find_preimages_single_gpu(
                     )
                     cl.enqueue_copy(engine.queue, cand_count_host, buf_ccnt, is_blocking=False).wait()
 
-                    n_cands = min(int(cand_count_host[0]), max_cands)
+                    raw_cands = int(cand_count_host[0])
+                    if raw_cands > max_cands:
+                        raise RuntimeError(
+                            f"Переповнення буфера кандидатів Етапу 1: {raw_cands} > {max_cands}"
+                        )
+                    n_cands = raw_cands
                     if n_cands > 0:
                         for c_off in range(0, n_cands, verify_chunk):
                             c_batch = min(verify_chunk, n_cands - c_off)
@@ -1129,10 +1135,14 @@ def find_preimages_multi_gpu(
     if num_targets == 0:
         return []
 
+    max_b = min(target_batch_size, num_targets)
+    max_cands = max(262144, min(4_000_000, max_b * 2048))
     max_bitset_log2 = _clamp_bitset_bits(engine, bitset_bits)
     clamped_vram_frac = max(0.1, min(0.95, float(vram_fraction)))
     usable_vram = int(engine.global_mem_bytes * clamped_vram_frac)
-    reserve_bytes = (1 << (max_bitset_log2 - 3)) + 64 * 1024 * 1024
+    y_state_reserve = min(256 * 1024 * 1024, max_b * max(1, len(tables)) * 4)
+    cands_reserve = max_cands * 16
+    reserve_bytes = (1 << (max_bitset_log2 - 3)) + y_state_reserve + cands_reserve + 32 * 1024 * 1024
     budget_pair_bytes = max(64 * 1024 * 1024, usable_vram - reserve_bytes)
     single_buf_limit = min(engine.max_alloc_bytes, budget_pair_bytes // 2)
     max_pair_bytes = max(64 * 1024 * 1024, min(single_buf_limit * 2, budget_pair_bytes))
@@ -1171,8 +1181,6 @@ def find_preimages_multi_gpu(
         bit_mask = np.uint32((1 << bits_log2) - 1)
         bitset_bytes = 1 << (bits_log2 - 3)
 
-        max_b = min(target_batch_size, num_targets)
-        max_cands = max(65536, max_b * 64)
         next_log = log_step
 
         buf_keys = buf_vals = buf_offsets = buf_r = buf_bitset = None
@@ -1265,7 +1273,13 @@ def find_preimages_multi_gpu(
                     )
                     cl.enqueue_copy(engine.queue, cand_count_host, buf_ccnt, is_blocking=False).wait()
 
-                    n_cands = min(int(cand_count_host[0]), max_cands)
+                    raw_cands = int(cand_count_host[0])
+                    if raw_cands > max_cands and audit_fn:
+                        audit_fn(
+                            f"[{stage_label}] УВАГА: переповнення буфера кандидатів "
+                            f"({raw_cands} > {max_cands}), частина кандидатів обрізана!"
+                        )
+                    n_cands = min(raw_cands, max_cands)
                     if n_cands > 0:
                         for c_off in range(0, n_cands, verify_chunk):
                             c_batch = min(verify_chunk, n_cands - c_off)

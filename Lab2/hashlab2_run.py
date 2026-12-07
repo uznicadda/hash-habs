@@ -5,11 +5,12 @@ import csv
 import gc
 import math
 import os
-import struct
 import time
 from datetime import datetime
 from pathlib import Path
 from typing import Optional
+
+from hashbase import RIPEMD320
 
 from hashlab2_algo import (
     RedundancyFunction,
@@ -20,97 +21,9 @@ from hashlab2_algo import (
     find_preimages_single_gpu,
 )
 
-_RMD320_RL = (
-    0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15,
-    7, 4, 13, 1, 10, 6, 15, 3, 12, 0, 9, 5, 2, 14, 11, 8,
-    3, 10, 14, 4, 9, 15, 8, 1, 2, 7, 0, 6, 13, 11, 5, 12,
-    1, 9, 11, 10, 0, 8, 12, 4, 13, 3, 7, 15, 14, 5, 6, 2,
-    4, 0, 5, 9, 7, 12, 2, 10, 14, 1, 3, 8, 11, 6, 15, 13,
-)
-_RMD320_RR = (
-    5, 14, 7, 0, 9, 2, 11, 4, 13, 6, 15, 8, 1, 10, 3, 12,
-    6, 11, 3, 7, 0, 13, 5, 10, 14, 15, 8, 12, 4, 9, 1, 2,
-    15, 5, 1, 3, 7, 14, 6, 9, 11, 8, 12, 2, 10, 0, 4, 13,
-    8, 6, 4, 1, 3, 11, 15, 0, 5, 12, 2, 13, 9, 7, 10, 14,
-    12, 15, 10, 4, 1, 5, 8, 7, 6, 2, 13, 14, 0, 3, 9, 11,
-)
-_RMD320_SL = (
-    11, 14, 15, 12, 5, 8, 7, 9, 11, 13, 14, 15, 6, 7, 9, 8,
-    7, 6, 8, 13, 11, 9, 7, 15, 7, 12, 15, 9, 11, 7, 13, 12,
-    11, 13, 6, 7, 14, 9, 13, 15, 14, 8, 13, 6, 5, 12, 7, 5,
-    11, 12, 14, 15, 14, 15, 9, 8, 9, 14, 5, 6, 8, 6, 5, 12,
-    9, 15, 5, 11, 6, 8, 13, 12, 5, 12, 13, 14, 11, 8, 5, 6,
-)
-_RMD320_SR = (
-    8, 9, 9, 11, 13, 15, 15, 5, 7, 7, 8, 11, 14, 14, 12, 6,
-    9, 13, 15, 7, 12, 8, 9, 11, 7, 7, 12, 7, 6, 15, 13, 11,
-    9, 7, 15, 11, 8, 6, 6, 14, 12, 13, 5, 14, 13, 13, 7, 5,
-    15, 5, 8, 11, 14, 14, 6, 14, 6, 9, 12, 9, 12, 5, 15, 8,
-    8, 5, 12, 9, 12, 5, 14, 6, 8, 13, 6, 5, 15, 13, 11, 11,
-)
-_RMD320_KL = (0x00000000, 0x5A827999, 0x6ED9EBA1, 0x8F1BBCDC, 0xA953FD4E)
-_RMD320_KR = (0x50A28BE6, 0x5C4DD124, 0x6D703EF3, 0x7A6D76E9, 0x00000000)
-
-
-def _rol32(x: int, s: int) -> int:
-    x &= 0xFFFFFFFF
-    return ((x << s) | (x >> (32 - s))) & 0xFFFFFFFF
-
-
-def _rmd_f(j: int, x: int, y: int, z: int) -> int:
-    if j < 16:
-        return x ^ y ^ z
-    if j < 32:
-        return (x & y) | ((~x & 0xFFFFFFFF) & z)
-    if j < 48:
-        return (x | (~y & 0xFFFFFFFF)) ^ z
-    if j < 64:
-        return (x & z) | (y & (~z & 0xFFFFFFFF))
-    return x ^ (y | (~z & 0xFFFFFFFF))
-
 
 def ripemd320_bytes(data: bytes) -> bytes:
-    raw = data.hex().encode("ascii")
-    h = [
-        0x67452301, 0xEFCDAB89, 0x98BADCFE, 0x10325476, 0xC3D2E1F0,
-        0x76543210, 0xFEDCBA98, 0x89ABCDEF, 0x01234567, 0x3C2D1E0F,
-    ]
-    bit_len = len(raw) * 8
-    padded = raw + b"\x80"
-    rem = (56 - len(padded) % 64) % 64
-    padded += b"\x00" * rem + struct.pack("<Q", bit_len)
-
-    for off in range(0, len(padded), 64):
-        x_words = struct.unpack("<16I", padded[off : off + 64])
-        left = h[:5]
-        right = h[5:]
-        for j in range(80):
-            ia = (-j) % 5
-            ib = (1 - j) % 5
-            ic = (2 - j) % 5
-            id_ = (3 - j) % 5
-            ie = (4 - j) % 5
-            t = (left[ia] + _rmd_f(j, left[ib], left[ic], left[id_]) + x_words[_RMD320_RL[j]] + _RMD320_KL[j // 16]) & 0xFFFFFFFF
-            left[ia] = (_rol32(t, _RMD320_SL[j]) + left[ie]) & 0xFFFFFFFF
-            left[ic] = _rol32(left[ic], 10)
-            t = (right[ia] + _rmd_f(79 - j, right[ib], right[ic], right[id_]) + x_words[_RMD320_RR[j]] + _RMD320_KR[j // 16]) & 0xFFFFFFFF
-            right[ia] = (_rol32(t, _RMD320_SR[j]) + right[ie]) & 0xFFFFFFFF
-            right[ic] = _rol32(right[ic], 10)
-            if j == 15:
-                left[0], right[0] = right[0], left[0]
-            elif j == 31:
-                left[1], right[1] = right[1], left[1]
-            elif j == 47:
-                left[2], right[2] = right[2], left[2]
-            elif j == 63:
-                left[3], right[3] = right[3], left[3]
-            elif j == 79:
-                left[4], right[4] = right[4], left[4]
-        for idx in range(5):
-            h[idx] = (h[idx] + left[idx]) & 0xFFFFFFFF
-            h[idx + 5] = (h[idx + 5] + right[idx]) & 0xFFFFFFFF
-
-    return struct.pack("<10I", *h)
+    return bytes.fromhex(RIPEMD320().generate_hash(data.hex()))
 
 MESSAGE_BYTES = 32
 N_EXPERIMENTS = 10000
@@ -270,12 +183,17 @@ def _evaluate_results(
 
     for idx, (target_h, preimage) in enumerate(zip(targets, preimages), start=1):
         if preimage is not None:
+            check_h = ripemd320_bytes(preimage)[-4:]
+            if check_h != target_h:
+                raise AssertionError(
+                    f"Помилка перевірки прообразу: h(preimage)=0x{check_h.hex()} != 0x{target_h.hex()}"
+                )
             success_count += 1
             if logged_success < max_examples:
                 logged_success += 1
                 audit.log(
                     f"[{stage_label}] Приклад успіху #{logged_success} (ітерація {idx}): "
-                    f"target_h=0x{target_h.hex()} -> preimage=0x{preimage.hex()}",
+                    f"target_h=0x{target_h.hex()} -> preimage=0x{preimage.hex()} (перевірка OK)",
                     echo=False,
                 )
         else:
@@ -288,10 +206,12 @@ def _evaluate_results(
                     echo=False,
                 )
 
+    pct_ok = (success_count / total * 100.0) if total else 0.0
+    pct_fail = (fail_count / total * 100.0) if total else 0.0
     audit.log(
         f"[{stage_label}] Пошук завершено за {elapsed:.2f} с: "
-        f"успіхів={success_count}/{total} ({success_count / total * 100:.2f}%), "
-        f"помилок={fail_count}/{total} ({fail_count / total * 100:.2f}%)"
+        f"успіхів={success_count}/{total} ({pct_ok:.2f}%), "
+        f"помилок={fail_count}/{total} ({pct_fail:.2f}%)"
     )
     return success_count, fail_count
 
